@@ -3,6 +3,8 @@ package androidbinary
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"unicode/utf16"
 )
@@ -41,6 +43,18 @@ type ResChunkHeader struct {
 	Type       ChunkType
 	HeaderSize uint16
 	Size       uint32
+}
+
+// validate checks the sizes in the header.
+// limit is the number of bytes available for the chunk in the enclosing section.
+func (h *ResChunkHeader) validate(limit int64) error {
+	if int(h.HeaderSize) < binary.Size(h) {
+		return fmt.Errorf("androidbinary: invalid chunk header size: %d", h.HeaderSize)
+	}
+	if h.Size < uint32(h.HeaderSize) || int64(h.Size) > limit {
+		return fmt.Errorf("androidbinary: invalid chunk size: %d", h.Size)
+	}
+	return nil
 }
 
 // Flags are flags for string pool header.
@@ -128,27 +142,44 @@ func (pool *ResStringPool) HasString(ref ResStringPoolRef) bool {
 	return int(ref) >= 0 && int(ref) < len(pool.Strings)
 }
 
+// maxStringPoolExpansion limits the total size of the strings in a string pool,
+// relative to the size of the data they are read from.
+// It never exceeds 1 unless strings overlap each other.
+const maxStringPoolExpansion = 4
+
 func readStringPool(sr *io.SectionReader) (*ResStringPool, error) {
 	sp := new(ResStringPool)
 	if err := binary.Read(sr, binary.LittleEndian, &sp.Header); err != nil {
 		return nil, err
 	}
-
-	stringStarts := make([]uint32, sp.Header.StringCount)
-	if err := binary.Read(sr, binary.LittleEndian, stringStarts); err != nil {
+	if err := sp.Header.Header.validate(sr.Size()); err != nil {
 		return nil, err
 	}
 
-	styleStarts := make([]uint32, sp.Header.StyleCount)
-	if err := binary.Read(sr, binary.LittleEndian, styleStarts); err != nil {
+	stringStarts, err := readUint32s(sr, sp.Header.StringCount)
+	if err != nil {
+		return nil, err
+	}
+
+	styleStarts, err := readUint32s(sr, sp.Header.StyleCount)
+	if err != nil {
 		return nil, err
 	}
 
 	sp.Strings = make([]string, sp.Header.StringCount)
+	decoded := make(map[uint32]string) // offset => string
+	var total, maxEnd int64
 	for i, start := range stringStarts {
+		// Strings at the same offset are shared.
+		if str, ok := decoded[start]; ok {
+			sp.Strings[i] = str
+			continue
+		}
+
 		var str string
 		var err error
-		if _, err := sr.Seek(int64(sp.Header.StringStart+start), io.SeekStart); err != nil {
+		begin := int64(sp.Header.StringStart) + int64(start)
+		if _, err := sr.Seek(begin, io.SeekStart); err != nil {
 			return nil, err
 		}
 		if (sp.Header.Flags & UTF8Flag) == 0 {
@@ -159,12 +190,28 @@ func readStringPool(sr *io.SectionReader) (*ResStringPool, error) {
 		if err != nil {
 			return nil, err
 		}
+
+		// Overlapped strings can expand a small input into huge strings.
+		// The end offset is backed by the data actually read, unlike the chunk size.
+		end, err := sr.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, err
+		}
+		if end > maxEnd {
+			maxEnd = end
+		}
+		total += end - begin
+		if total > maxStringPoolExpansion*maxEnd {
+			return nil, errors.New("androidbinary: too many overlapped strings in the string pool")
+		}
+
+		decoded[start] = str
 		sp.Strings[i] = str
 	}
 
 	sp.Styles = make([]ResStringPoolSpan, sp.Header.StyleCount)
 	for i, start := range styleStarts {
-		if _, err := sr.Seek(int64(sp.Header.StylesStart+start), io.SeekStart); err != nil {
+		if _, err := sr.Seek(int64(sp.Header.StylesStart)+int64(start), io.SeekStart); err != nil {
 			return nil, err
 		}
 		if err := binary.Read(sr, binary.LittleEndian, &sp.Styles[i]); err != nil {
@@ -175,6 +222,42 @@ func readStringPool(sr *io.SectionReader) (*ResStringPool, error) {
 	return sp, nil
 }
 
+// readBytes reads exactly n bytes from r.
+// n may come from untrusted input, so the buffer for a large n grows
+// only as the data is actually read.
+func readBytes(r io.Reader, n int64) ([]byte, error) {
+	const maxPrealloc = 64 * 1024
+	if n <= maxPrealloc {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+
+	buf := new(bytes.Buffer)
+	if _, err := io.CopyN(buf, r, n); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// readUint32s reads count little endian integers from r.
+func readUint32s(r io.Reader, count uint32) ([]uint32, error) {
+	buf, err := readBytes(r, int64(count)*4)
+	if err != nil {
+		return nil, err
+	}
+	ret := make([]uint32, count)
+	for i := range ret {
+		ret[i] = binary.LittleEndian.Uint32(buf[i*4:])
+	}
+	return ret, nil
+}
+
 func readUTF16(sr *io.SectionReader) (string, error) {
 	// read length of string
 	size, err := readUTF16length(sr)
@@ -183,9 +266,13 @@ func readUTF16(sr *io.SectionReader) (string, error) {
 	}
 
 	// read string value
-	buf := make([]uint16, size)
-	if err := binary.Read(sr, binary.LittleEndian, buf); err != nil {
+	data, err := readBytes(sr, int64(size)*2)
+	if err != nil {
 		return "", err
+	}
+	buf := make([]uint16, size)
+	for i := range buf {
+		buf[i] = binary.LittleEndian.Uint16(data[i*2:])
 	}
 	return string(utf16.Decode(buf)), nil
 }

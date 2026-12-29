@@ -230,7 +230,7 @@ func NewTableFile(r io.ReaderAt) (*TableFile, error) {
 
 	offset := int64(header.Header.HeaderSize)
 	for offset < int64(header.Header.Size) {
-		chunkHeader, err := f.readChunk(sr, offset)
+		chunkHeader, err := f.readChunk(sr, offset, int64(header.Header.Size)-offset)
 		if err != nil {
 			return nil, err
 		}
@@ -283,7 +283,11 @@ func (f *TableFile) GetResource(id ResID, config *ResTableConfig) (interface{}, 
 	case TypeNull:
 		return nil, nil
 	case TypeString:
-		return f.GetString(ResStringPoolRef(v.Data)), nil
+		ref := ResStringPoolRef(v.Data)
+		if !f.HasString(ref) {
+			return nil, &InvalidReferenceError{Ref: ref}
+		}
+		return f.GetString(ref), nil
 	case TypeIntDec:
 		return v.Data, nil
 	case TypeIntHex:
@@ -295,12 +299,19 @@ func (f *TableFile) GetResource(id ResID, config *ResTableConfig) (interface{}, 
 }
 
 // GetString returns a string referenced by ref.
+// It panics if the pool doesn't contain ref.
 func (f *TableFile) GetString(ref ResStringPoolRef) string {
 	return f.stringPool.GetString(ref)
 }
 
-func (f *TableFile) readChunk(r io.ReaderAt, offset int64) (*ResChunkHeader, error) {
-	sr := io.NewSectionReader(r, offset, 1<<63-1-offset)
+// HasString returns whether the string pool contains ref.
+func (f *TableFile) HasString(ref ResStringPoolRef) bool {
+	return f.stringPool.HasString(ref)
+}
+
+// readChunk reads the chunk at offset. limit is the maximum size of the chunk.
+func (f *TableFile) readChunk(r io.ReaderAt, offset, limit int64) (*ResChunkHeader, error) {
+	sr := io.NewSectionReader(r, offset, limit)
 	chunkHeader := &ResChunkHeader{}
 	if _, err := sr.Seek(0, io.SeekStart); err != nil {
 		return nil, err
@@ -308,17 +319,21 @@ func (f *TableFile) readChunk(r io.ReaderAt, offset int64) (*ResChunkHeader, err
 	if err := binary.Read(sr, binary.LittleEndian, chunkHeader); err != nil {
 		return nil, err
 	}
-
-	var err error
-	if _, err := sr.Seek(0, io.SeekStart); err != nil {
+	if err := chunkHeader.validate(limit); err != nil {
 		return nil, err
 	}
+
+	var err error
+	sr = io.NewSectionReader(r, offset, int64(chunkHeader.Size))
 	switch chunkHeader.Type {
 	case ResStringPoolChunkType:
 		f.stringPool, err = readStringPool(sr)
 	case ResTablePackageType:
 		var tablePackage *TablePackage
 		tablePackage, err = readTablePackage(sr)
+		if err != nil {
+			return nil, err
+		}
 		f.tablePackages[tablePackage.Header.ID] = tablePackage
 	}
 	if err != nil {
@@ -335,6 +350,12 @@ func readTablePackage(sr *io.SectionReader) (*TablePackage, error) {
 		return nil, err
 	}
 	tablePackage.Header = *header
+	if header.TypeStrings > header.Header.Size {
+		return nil, fmt.Errorf("androidbinary: invalid type strings offset: %d", header.TypeStrings)
+	}
+	if header.KeyStrings > header.Header.Size {
+		return nil, fmt.Errorf("androidbinary: invalid key strings offset: %d", header.KeyStrings)
+	}
 
 	srTypes := io.NewSectionReader(sr, int64(header.TypeStrings), int64(header.Header.Size-header.TypeStrings))
 	if typeStrings, err := readStringPool(srTypes); err == nil {
@@ -359,6 +380,9 @@ func readTablePackage(sr *io.SectionReader) (*TablePackage, error) {
 		if err := binary.Read(sr, binary.LittleEndian, chunkHeader); err != nil {
 			return nil, err
 		}
+		if err := chunkHeader.validate(int64(header.Header.Size) - offset); err != nil {
+			return nil, err
+		}
 
 		var err error
 		chunkReader := io.NewSectionReader(sr, offset, int64(chunkHeader.Size))
@@ -369,6 +393,9 @@ func readTablePackage(sr *io.SectionReader) (*TablePackage, error) {
 		case ResTableTypeType:
 			var tableType *TableType
 			tableType, err = readTableType(chunkHeader, chunkReader)
+			if err != nil {
+				return nil, err
+			}
 			tablePackage.TableTypes = append(tablePackage.TableTypes, tableType)
 		case ResTableTypeSpecType:
 			_, err = readTableTypeSpec(chunkReader)
@@ -396,11 +423,11 @@ func readTableType(chunkHeader *ResChunkHeader, sr *io.SectionReader) (*TableTyp
 		return nil, err
 	}
 
-	entryIndexes := make([]uint32, header.EntryCount)
 	if _, err := sr.Seek(int64(header.Header.HeaderSize), io.SeekStart); err != nil {
 		return nil, err
 	}
-	if err := binary.Read(sr, binary.LittleEndian, entryIndexes); err != nil {
+	entryIndexes, err := readUint32s(sr, header.EntryCount)
+	if err != nil {
 		return nil, err
 	}
 
@@ -409,7 +436,7 @@ func readTableType(chunkHeader *ResChunkHeader, sr *io.SectionReader) (*TableTyp
 		if index == 0xFFFFFFFF {
 			continue
 		}
-		if _, err := sr.Seek(int64(header.EntriesStart+index), io.SeekStart); err != nil {
+		if _, err := sr.Seek(int64(header.EntriesStart)+int64(index), io.SeekStart); err != nil {
 			return nil, err
 		}
 		var key ResTableEntry
@@ -432,14 +459,10 @@ func readTableTypeSpec(sr *io.SectionReader) ([]uint32, error) {
 		return nil, err
 	}
 
-	flags := make([]uint32, header.EntryCount)
 	if _, err := sr.Seek(int64(header.Header.HeaderSize), io.SeekStart); err != nil {
 		return nil, err
 	}
-	if err := binary.Read(sr, binary.LittleEndian, flags); err != nil {
-		return nil, err
-	}
-	return flags, nil
+	return readUint32s(sr, header.EntryCount)
 }
 
 // IsMoreSpecificThan returns true if c is more specific than o.
