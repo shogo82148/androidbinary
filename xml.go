@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -15,6 +16,22 @@ type XMLFile struct {
 	notPrecessedNS map[ResStringPoolRef]ResStringPoolRef
 	namespaces     xmlNamespaces
 	xmlBuffer      bytes.Buffer
+	offset         int64 // offset of the chunk being read
+}
+
+// The limit of the output size is minXMLOutputLimit + maxXMLExpansion * (size of the input already read).
+// Short references to a long string can expand a small input into a huge output.
+const (
+	minXMLOutputLimit = 1 << 20
+	maxXMLExpansion   = 16
+)
+
+// checkOutputSize returns an error if the output is too large for the input.
+func (f *XMLFile) checkOutputSize() error {
+	if int64(f.xmlBuffer.Len()) > minXMLOutputLimit+maxXMLExpansion*f.offset {
+		return errors.New("androidbinary: the XML output is too large for the input")
+	}
+	return nil
 }
 
 type InvalidReferenceError struct {
@@ -144,17 +161,13 @@ func (f *XMLFile) readChunk(r io.ReaderAt, offset int64) (*ResChunkHeader, error
 	if err := binary.Read(sr, binary.LittleEndian, chunkHeader); err != nil {
 		return nil, err
 	}
-	if chunkHeader.HeaderSize < uint16(binary.Size(chunkHeader)) {
-		return nil, fmt.Errorf("androidbinary: invalid chunk header size: %d", chunkHeader.HeaderSize)
-	}
-	if chunkHeader.Size < uint32(chunkHeader.HeaderSize) {
-		return nil, fmt.Errorf("androidbinary: invalid chunk size: %d", chunkHeader.Size)
+	if err := chunkHeader.validate(sr.Size()); err != nil {
+		return nil, err
 	}
 
 	var err error
-	if _, err := sr.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
+	f.offset = offset
+	sr = io.NewSectionReader(r, offset, int64(chunkHeader.Size))
 	switch chunkHeader.Type {
 	case ResStringPoolChunkType:
 		f.stringPool, err = readStringPool(sr)
@@ -168,6 +181,9 @@ func (f *XMLFile) readChunk(r io.ReaderAt, offset int64) (*ResChunkHeader, error
 		err = f.readEndElement(sr)
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := f.checkOutputSize(); err != nil {
 		return nil, err
 	}
 
@@ -254,7 +270,7 @@ func (f *XMLFile) readStartElement(sr *io.SectionReader) error {
 	}
 	ext := new(ResXMLTreeAttrExt)
 	if err := binary.Read(sr, binary.LittleEndian, ext); err != nil {
-		return nil
+		return err
 	}
 
 	tag, err := f.addNamespacePrefix(ext.NS, ext.Name)
@@ -276,18 +292,31 @@ func (f *XMLFile) readStartElement(sr *io.SectionReader) error {
 			fmt.Fprintf(&f.xmlBuffer, " xmlns:%s=\"", f.GetString(prefix))
 			xml.Escape(&f.xmlBuffer, []byte(f.GetString(uri)))
 			fmt.Fprint(&f.xmlBuffer, "\"")
+			if err := f.checkOutputSize(); err != nil {
+				return err
+			}
 		}
 		f.notPrecessedNS = nil
 	}
 
 	// process attributes
-	offset := int64(ext.AttributeStart + header.Header.HeaderSize)
+	offset := int64(ext.AttributeStart) + int64(header.Header.HeaderSize)
+	if ext.AttributeCount > 0 {
+		if int(ext.AttributeSize) < binary.Size(ResXMLTreeAttribute{}) {
+			return fmt.Errorf("androidbinary: invalid attribute size: %d", ext.AttributeSize)
+		}
+		if offset+int64(ext.AttributeSize)*int64(ext.AttributeCount) > sr.Size() {
+			return fmt.Errorf("androidbinary: invalid attribute count: %d", ext.AttributeCount)
+		}
+	}
 	for i := 0; i < int(ext.AttributeCount); i++ {
 		if _, err := sr.Seek(offset, io.SeekStart); err != nil {
 			return err
 		}
 		attr := new(ResXMLTreeAttribute)
-		binary.Read(sr, binary.LittleEndian, attr)
+		if err := binary.Read(sr, binary.LittleEndian, attr); err != nil {
+			return err
+		}
 
 		var value string
 		if attr.RawValue != NilResStringPoolRef {
@@ -324,6 +353,9 @@ func (f *XMLFile) readStartElement(sr *io.SectionReader) error {
 		fmt.Fprintf(&f.xmlBuffer, " %s=\"", name)
 		xml.Escape(&f.xmlBuffer, []byte(value))
 		fmt.Fprint(&f.xmlBuffer, "\"")
+		if err := f.checkOutputSize(); err != nil {
+			return err
+		}
 		offset += int64(ext.AttributeSize)
 	}
 	fmt.Fprint(&f.xmlBuffer, ">")
