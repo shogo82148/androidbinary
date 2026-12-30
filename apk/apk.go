@@ -86,7 +86,24 @@ func (k *Apk) Icon(resConfig *androidbinary.ResTableConfig) (image.Image, error)
 	if err != nil {
 		return nil, err
 	}
-	m, _, err := image.Decode(bytes.NewReader(imgData))
+	return decodeImage(imgData)
+}
+
+// maxImagePixels is the maximum number of pixels of an icon.
+// It is large enough for icons, which are usually 512x512 or smaller.
+const maxImagePixels = 4096 * 4096
+
+// decodeImage decodes an image. The decoders allocate memory based on the size
+// in the image header, which is untrusted, so check it before decoding.
+func decodeImage(data []byte) (image.Image, error) {
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if int64(config.Width)*int64(config.Height) > maxImagePixels {
+		return nil, fmt.Errorf("apk: image is too large: %dx%d", config.Width, config.Height)
+	}
+	m, _, err := image.Decode(bytes.NewReader(data))
 	return m, err
 }
 
