@@ -18,6 +18,7 @@ import (
 type Apk struct {
 	f         *os.File
 	zipreader *zip.Reader
+	size      int64 // size of the archive
 	manifest  Manifest
 	table     *androidbinary.TableFile
 }
@@ -53,6 +54,7 @@ func OpenZipReader(r io.ReaderAt, size int64) (*Apk, error) {
 	}
 	apk := &Apk{
 		zipreader: zipreader,
+		size:      size,
 	}
 	if err = apk.parseResources(); err != nil {
 		return nil, err
@@ -174,30 +176,45 @@ func (k *Apk) parseResources() (err error) {
 	return
 }
 
+// The limit of the decompressed size of a ZIP entry is
+// minZipEntryLimit + maxZipExpansion * (size of the archive).
+// A tiny archive can be expanded about 1000 times without the limit.
+const (
+	minZipEntryLimit = 16 << 20
+	maxZipExpansion  = 16
+)
+
+// readAll reads r until EOF. It returns an error if r has more than limit bytes.
+func readAll(r io.Reader, limit int64) ([]byte, error) {
+	buf := new(bytes.Buffer)
+	n, err := io.Copy(buf, io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if n > limit {
+		return nil, fmt.Errorf("apk: decompressed data is too large: the limit is %d bytes", limit)
+	}
+	return buf.Bytes(), nil
+}
+
 func (k *Apk) readZipFile(name string) (data []byte, err error) {
-	buf := bytes.NewBuffer(nil)
 	for _, file := range k.zipreader.File {
 		if file.Name != name {
 			continue
 		}
 
-		localFun := func() error {
-			rc, e := file.Open()
-			if e != nil {
-				return e
-			}
-			defer rc.Close()
-			if _, e = io.Copy(buf, rc); e != nil {
-				return e
-			}
-			return nil
+		limit := minZipEntryLimit + maxZipExpansion*k.size
+		if file.UncompressedSize64 > uint64(limit) {
+			return nil, fmt.Errorf("apk: file %q is too large: %d bytes, the limit is %d bytes", name, file.UncompressedSize64, limit)
 		}
 
-		if err = localFun(); err != nil {
-			return
+		rc, err := file.Open()
+		if err != nil {
+			return nil, err
 		}
-
-		return buf.Bytes(), nil
+		defer rc.Close()
+		// The size in the header is untrusted, so check the actual size too.
+		return readAll(rc, limit)
 	}
 	return nil, fmt.Errorf("apk: file %q not found", name)
 }
